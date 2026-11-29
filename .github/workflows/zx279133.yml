@@ -10,7 +10,7 @@
 # See /LICENSE for more information.
 #
 
-name: AN7581全系
+name: ZXIC全系
 
 on:
   repository_dispatch:
