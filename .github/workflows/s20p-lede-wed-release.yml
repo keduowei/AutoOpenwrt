@@ -1,0 +1,28 @@
+name: Release S20P LEDE WED
+
+on:
+  push:
+    branches:
+      - s20p-lede-wed
+    paths:
+      - 's20p-lede-wed/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2.1.0
+        with:
+          tag_name: s20p-lede-wed-20261230
+          name: CLX S20P LEDE 6.18.67 (mt76) + WED 无线卸载 + 硬件加速
+          body_path: s20p-lede-wed/RELEASE.md
+          files: s20p-lede-wed/*
+          fail_on_unmatched_files: true
