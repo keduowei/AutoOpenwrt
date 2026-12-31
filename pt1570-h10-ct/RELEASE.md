@@ -1,6 +1,6 @@
-# 亿华 PT1570-H10-CT（电信版）精简固件 — PE 硬件转发 + WFO WiFi 卸载（含 1.4GHz 超频版）
+# 友华 PT1570-H10-CT（电信版）精简固件 — PE 硬件转发 + WFO WiFi 卸载（含 1.4GHz 超频版）
 
-使用本地 Ubuntu 虚拟机在 `~/pt1570ct/openwrt`（Realtek RTL9617C / Taurus 平台，Linux 6.18.64）编译的亿华 PT1570-H10-CT 电信版（2.5G）固件，提供 **1.2GHz 标准版** 与 **1.4GHz 超频版** 两个镜像。
+使用本地 Ubuntu 虚拟机在 `~/pt1570ct/openwrt`（Realtek RTL9617C / Taurus 平台，Linux 6.18.64）编译的友华 PT1570-H10-CT 电信版（2.5G）固件，提供 **1.2GHz 标准版** 与 **1.4GHz 超频版** 两个镜像。
 
 无任何额外 LuCI 插件，仅保留光猫/NPU/PE 硬件转发、WFO WiFi 卸载与基础网络功能。
 
