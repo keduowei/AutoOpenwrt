@@ -28,10 +28,6 @@
 
 ![MT7986 硬件加速与卸载看板](https://raw.githubusercontent.com/keduowei/AutoOpenwrt/s20p-lede-wed/s20p-lede-wed/hwaccel-wed-dashboard.png)
 
-另附「MEDIATEK MT7986 · PPE COPROCESSOR」看板：PPE 引擎时钟 760.0 MHz，硬件加速就绪，角色模式为「通用数据面卸载（共享）+ 硬件 Wi-Fi 卸载（WED）」。
-
-![MT7986 PPE 协处理器看板](https://raw.githubusercontent.com/keduowei/AutoOpenwrt/s20p-lede-wed/s20p-lede-wed/ppe-wed-dashboard.jpg)
-
 ## 构建期对源码的 2 处最小改动（均为 `.git` 缺失引起）
 
 1. `rules.mk`：`AUTORELEASE` 的 fallback 由 `%s.%05d`（`261215.42580`）改为 `%s%05d`（纯数字），否则 apk 拒绝带小数点的版本号。
@@ -45,7 +41,6 @@
 - `config.buildinfo` / `feeds.buildinfo` / `version.buildinfo` — 构建信息
 - `s20p-wed.config` — 本次编译使用的 `.config`
 - `hwaccel-wed-dashboard.png` — 实机「硬件加速与卸载」完整看板截图（PPE + WED，1808×1127）
-- `ppe-wed-dashboard.jpg` — 实机 PPE 协处理器 / WED 看板截图
 
 ## 刷机
 
