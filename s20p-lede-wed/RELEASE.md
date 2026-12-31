@@ -22,9 +22,13 @@
 - **ShadowsocksR 已去掉**：`shadowsocksr-libev-ssr-local` / `-redir` 未编入（feed 自带 `src/` 残缺、补丁对不上上游，按需只要 xray 即可）；SS 客户端保留 `shadowsocks-rust-sslocal`。
 - **与路由器原插件清单的差异补齐**：`igmpproxy`、`luci-app-filemanager`(+zh-cn)、`kmod-hwmon-pwmfan`（给 `target/linux/mediatek/Makefile` 的 `FEATURES` 加 `pwm` 后 `CONFIG_PWM_SUPPORT=y` 才可见）。
 
-## 实测截图：PPE 协处理器看板（MT7986）
+## 实测截图：硬件加速与卸载（MT7986 / PPE + WED）
 
-路由器实机「MEDIATEK MT7986 · PPE COPROCESSOR」看板：PPE 引擎时钟 760.0 MHz，硬件加速就绪，角色模式为「通用数据面卸载（共享）+ 硬件 Wi-Fi 卸载（WED）」，对应 WED 与 PPE/HWNAT 同时生效。
+路由器实机「硬件加速与卸载」完整看板：**PPE 已启用 · 无线 WED 已启用**，MT7986C（Filogic 830）4×A53，LAN 端 br-lan 2.5G、WAN 端 2500Mb/s `pppoe-wan`（VLAN 3525）。FE 转发引擎 8/32768 流、绑定 5 口、IPv4 4 / IPv6 4、表项 58；上行 50 条卸载连接 / 20 条 `HW_OFFLOAD`、conntrack 总计 1223；无线 WED 下 PE0 无线上传（TX MIB 2,327,664）与 PE1 无线下发（RX MIB 1,875,701）均在运行，证明 PPE/HWNAT 与 WiFi 硬件卸载同时生效。
+
+![MT7986 硬件加速与卸载看板](https://raw.githubusercontent.com/keduowei/AutoOpenwrt/s20p-lede-wed/s20p-lede-wed/hwaccel-wed-dashboard.png)
+
+另附「MEDIATEK MT7986 · PPE COPROCESSOR」看板：PPE 引擎时钟 760.0 MHz，硬件加速就绪，角色模式为「通用数据面卸载（共享）+ 硬件 Wi-Fi 卸载（WED）」。
 
 ![MT7986 PPE 协处理器看板](https://raw.githubusercontent.com/keduowei/AutoOpenwrt/s20p-lede-wed/s20p-lede-wed/ppe-wed-dashboard.jpg)
 
@@ -40,6 +44,7 @@
 - `openwrt-mediatek-filogic-clx_s20p.manifest` — 包清单（393 行）
 - `config.buildinfo` / `feeds.buildinfo` / `version.buildinfo` — 构建信息
 - `s20p-wed.config` — 本次编译使用的 `.config`
+- `hwaccel-wed-dashboard.png` — 实机「硬件加速与卸载」完整看板截图（PPE + WED，1808×1127）
 - `ppe-wed-dashboard.jpg` — 实机 PPE 协处理器 / WED 看板截图
 
 ## 刷机
