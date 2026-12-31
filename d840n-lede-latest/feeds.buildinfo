@@ -1,0 +1,6 @@
+src-git packages https://github.com/coolsnowwolf/packages.git^6464fe8
+src-git luci https://github.com/coolsnowwolf/luci.git^641f918
+src-git routing https://github.com/coolsnowwolf/routing.git^2d0f967
+src-git telephony https://github.com/coolsnowwolf/telephony.git^d3bcb15
+src-git helloworld https://github.com/fw876/helloworld.git^3e29e74
+src-git video https://github.com/coolsnowwolf/video^3a27d96

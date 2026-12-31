@@ -1,0 +1,3 @@
+CONFIG_TARGET_zte=y
+CONFIG_TARGET_zte_zx279133=y
+CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d840n=y

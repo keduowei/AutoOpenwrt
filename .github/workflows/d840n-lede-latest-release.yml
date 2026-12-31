@@ -1,0 +1,28 @@
+name: Release D840N LEDE Latest
+
+on:
+  push:
+    branches:
+      - d840n-lede-latest
+    paths:
+      - 'd840n-lede-latest/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2.1.0
+        with:
+          tag_name: d840n-lede-latest-20261231
+          name: Skyworth SK-D840N LEDE 7.3.11 (ZX279133) 光猫精简版 + NPU 硬件加速
+          body_path: d840n-lede-latest/RELEASE.md
+          files: d840n-lede-latest/*
+          fail_on_unmatched_files: true
