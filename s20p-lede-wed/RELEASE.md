@@ -22,6 +22,12 @@
 - **ShadowsocksR 已去掉**：`shadowsocksr-libev-ssr-local` / `-redir` 未编入（feed 自带 `src/` 残缺、补丁对不上上游，按需只要 xray 即可）；SS 客户端保留 `shadowsocks-rust-sslocal`。
 - **与路由器原插件清单的差异补齐**：`igmpproxy`、`luci-app-filemanager`(+zh-cn)、`kmod-hwmon-pwmfan`（给 `target/linux/mediatek/Makefile` 的 `FEATURES` 加 `pwm` 后 `CONFIG_PWM_SUPPORT=y` 才可见）。
 
+## 实测截图：PPE 协处理器看板（MT7986）
+
+路由器实机「MEDIATEK MT7986 · PPE COPROCESSOR」看板：PPE 引擎时钟 760.0 MHz，硬件加速就绪，角色模式为「通用数据面卸载（共享）+ 硬件 Wi-Fi 卸载（WED）」，对应 WED 与 PPE/HWNAT 同时生效。
+
+![MT7986 PPE 协处理器看板](https://raw.githubusercontent.com/keduowei/AutoOpenwrt/s20p-lede-wed/s20p-lede-wed/ppe-wed-dashboard.jpg)
+
 ## 构建期对源码的 2 处最小改动（均为 `.git` 缺失引起）
 
 1. `rules.mk`：`AUTORELEASE` 的 fallback 由 `%s.%05d`（`261215.42580`）改为 `%s%05d`（纯数字），否则 apk 拒绝带小数点的版本号。
@@ -34,6 +40,7 @@
 - `openwrt-mediatek-filogic-clx_s20p.manifest` — 包清单（393 行）
 - `config.buildinfo` / `feeds.buildinfo` / `version.buildinfo` — 构建信息
 - `s20p-wed.config` — 本次编译使用的 `.config`
+- `ppe-wed-dashboard.jpg` — 实机 PPE 协处理器 / WED 看板截图
 
 ## 刷机
 
