@@ -1,0 +1,28 @@
+name: Release S20P LEDE WED HQoS
+
+on:
+  push:
+    branches:
+      - s20p-lede-wed-hqos
+    paths:
+      - 's20p-lede-wed-hqos/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2.1.0
+        with:
+          tag_name: s20p-lede-wed-hqos-20270101
+          name: CLX S20P LEDE 6.18.67 + WED + PPE/HWNAT + MT7986 硬件级 QoS (HQoS/PPPQ)
+          body_path: s20p-lede-wed-hqos/RELEASE.md
+          files: s20p-lede-wed-hqos/*
+          fail_on_unmatched_files: true
