@@ -1,14 +1,8 @@
-# CLX S20P LEDE 6.18.67 + WED + PPE/HWNAT + HQoS/PPPQ + 硬件加速界面
+# CLX S20P LEDE 6.18.67 + WED + PPE/HWNAT + HQoS/PPPQ + 硬件加速界面（卡片式新版）
 
-在 `s20p-lede-wed-hqos-20270101` 基础上补齐此前缺失的两块：
+本版替换原 `s20p-lede-wed-hqos-ui-20270102` 的固件与清单。内核与插件配置保持不变，重点把「网络 → 硬件加速」重做成卡片式硬件卸载与芯片加速看板，并补齐逐队列编辑下发能力（包版本 `luci-app-s20p-hwaccel 1.0-r3`）。
 
-1. **硬件加速 / HQoS 有 LuCI 界面了**（新增 `luci-app-s20p-hwaccel`，菜单：**网络 → 硬件加速**）
-2. **HQoS 开机自动生效**（此前 `qos_toggle` 只由首次开机的 uci-defaults 写一次，`qos_toggle` 是内存变量，重启就会掉回 0，等于没开）
-
-同时修了两个内核侧小问题（`999z-mtk-hqos-qos-read.patch`）：
-
-- `qos_toggle` 的 read 原实现用 `pr_info()` 打到内核日志，`cat` 永远读不到 —— 改成 `seq_printf()`，现在 `cat /sys/kernel/debug/ppe0/qos_toggle` 会返回当前模式 `0/1/2`
-- `qos_toggle` debugfs 节点权限从 `0444` 改为 `0644`（原 `S_IRUGO` 无写权限位）
+![MT7986 硬件加速与芯片卸载面板](https://github.com/keduowei/AutoOpenwrt/releases/download/s20p-lede-wed-hqos-ui-20270102/hwaccel-wed-qos-ui.png)
 
 ## 固件信息
 
@@ -16,18 +10,18 @@
 |---|---|
 | 目标 | `mediatek/filogic` — `clx_s20p`（MT7986A / NETSYS v2） |
 | 内核 | 6.18.67（`999-mtk-hqos-6.18.patch` + `999z-mtk-hqos-qos-read.patch`） |
-| 固件文件 | `openwrt-mediatek-filogic-clx_s20p-squashfs-sysupgrade.bin`（47,892,726 字节） |
-| SHA256 | `4170c19b74aca20084b930d629d65a4928d5f859e25b0209fd101eee9e93efd6` |
-| 包清单 | 394 包（上一版 393 + `luci-app-s20p-hwaccel`），PassWall(Xray) / WED / PPE / HQoS 全部保留 |
+| 固件文件 | `openwrt-mediatek-filogic-clx_s20p-squashfs-sysupgrade.bin`（47,902,966 字节） |
+| SHA256 | `9eb9fc80a054497e585f83160ea432a490683f5d665f3a0ec8fa52b272f63054` |
+| 包清单 | 394 包（`luci-app-s20p-hwaccel 1.0-r3`），PassWall(Xray) / WED / PPE / HQoS 全部保留 |
 
-## 新增：网络 → 硬件加速（LuCI 面板）
+## 新版「网络 → 硬件加速」界面
 
-- **运行状态**（每 5 秒刷新）：内核版本、PPE 流表条目数、WED 是否生效、软件/硬件/IPv6 流量卸载状态、`qos_toggle` 当前生效值、开机配置值
-- **流量卸载**：软件 / 硬件 PPE(HWNAT) / IPv6 硬件开关
-- **WiFi 硬件卸载（WED）**：写 `/etc/modules.conf` 的 `options mt7915e wed_enable=1`，重启生效
-- **硬件级 QoS（HQoS / PPPQ）**：`0` 关闭 / `1` HQoS（ct mark 选队列）/ `2` PPPQ 按端口队列 + ct mark
+- **顶部操作栏**：实时刷新时间、暂停/恢复 5 秒自动刷新、立即应用规则
+- **8 张实时状态卡**：DMA LSO、page_pool 零拷贝、多核收包调优、PPE 活跃流数、WED TX/RX MIB、HQoS 模式、IPv6 硬件卸载、组播 m2u
+- **芯片卸载架构图**：LAN 端口 → PPE 转发引擎 / QDMA HQoS / WED 无线卸载 → WAN 端口，附逐项状态明细表
+- **队列设置**：HQoS 模式 `0/1/2`、软件/硬件/IPv6 流量卸载与 WED 开关、16 条 `qdma_txq` 逐行「编辑」下发、`qdma_sch0` WRR 启停
 
-配置保存在 `/etc/config/hwaccel`，点击「保存并应用」后立即生效并落盘；每次开机由 `/etc/init.d/s20p-hwaccel`（START=99）重新应用，重启后不再丢。
+开关与 HQoS 模式保存在 `/etc/config/hwaccel`，由 `/etc/init.d/s20p-hwaccel`（START=99）每次开机应用；逐队列 WRR/限速参数直接写 debugfs，立即生效，重启后需重新下发。
 
 ## 开机默认值（已写进固件，无需手动配置）
 
@@ -69,6 +63,7 @@ uci set hwaccel.settings.hqos_mode=2 && uci commit hwaccel
 
 - `openwrt-mediatek-filogic-clx_s20p-squashfs-sysupgrade.bin` — sysupgrade 固件
 - `openwrt-mediatek-filogic-clx_s20p.manifest` — 包清单（394 行）
+- `hwaccel-wed-qos-ui.png` — 新版硬件加速面板真机截图
 - `999-mtk-hqos-6.18.patch` — 6.18.67 内核 HQoS/PPPQ/DSCP 完整移植补丁
 - `999z-mtk-hqos-qos-read.patch` — `qos_toggle` 读取（seq_printf）与权限（0644）修复
 
@@ -80,4 +75,4 @@ sha256sum openwrt-mediatek-filogic-clx_s20p-squashfs-sysupgrade.bin
 sysupgrade -c /tmp/openwrt-mediatek-filogic-clx_s20p-squashfs-sysupgrade.bin
 ```
 
-刷完进后台：**网络 → 硬件加速**，可直接看到 PPE / WED / HQoS 的运行状态并开关。
+刷完进后台：**网络 → 硬件加速**，可直接看到 PPE / WED / HQoS 的运行状态、逐队列编辑并开关。

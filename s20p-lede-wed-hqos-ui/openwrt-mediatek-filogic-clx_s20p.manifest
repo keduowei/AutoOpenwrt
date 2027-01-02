@@ -283,7 +283,7 @@ luci-app-oui - 1.0.9-r1
 luci-app-package-manager - 26.347.59844~583c927
 luci-app-passwall - 26.12.13-r1
 luci-app-rtp2httpd - 3.17.2-r1
-luci-app-s20p-hwaccel - 1.0-r1
+luci-app-s20p-hwaccel - 1.0-r3
 luci-app-upnp - 26.347.59844~583c927-r2
 luci-app-vsftpd - 26.347.59844~583c927
 luci-app-wol - 26.347.59844~583c927
