@@ -1,0 +1,1173 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -33,6 +33,8 @@
+  */
+ #define MTK_DSA_USER_PORT_MAX	32
+ 
++#define MTK_QDMA_NUM_QUEUES	16
++#define MTK_QDMA_QUEUE_MASK	(MTK_QDMA_NUM_QUEUES - 1)
+ #define MTK_QTX_PER_PAGE	16
+ #define MTK_QDMA_PAGE_SIZE	2048
+ #define MTK_MAX_RX_LENGTH	1536
+@@ -280,6 +282,12 @@
+ 
+ /* QDMA TX Scheduler Rate Control Register */
+ #define MTK_QDMA_TX_SCH_MAX_WFQ		BIT(15)
++#define MTK_QDMA_TX_SCH			GENMASK(15, 0)
++#define MTK_QDMA_TX_SCH_RATE_EN		BIT(11)
++#define MTK_QDMA_TX_SCH_RATE_MAN	GENMASK(10, 4)
++#define MTK_QDMA_TX_SCH_RATE_EXP	GENMASK(3, 0)
++#define MTK_QTX_CFG_HW_RESV		GENMASK(15, 8)
++#define MTK_QTX_CFG_SW_RESV		GENMASK(7, 0)
+ 
+ /* QDMA Global Configuration Register */
+ #define MTK_RX_2B_OFFSET	BIT(31)
+@@ -1430,6 +1438,7 @@
+ 
+ 	struct metadata_dst		*dsa_meta[MTK_MAX_DSA_PORTS];
+ 
++	u8				qos_toggle;
+ 	struct mtk_ppe			*ppe[3];
+ 	struct rhashtable		flow_table;
+ 
+@@ -1627,3 +1636,25 @@
+ 
+ 
+ #endif /* MTK_ETH_H */
++static inline bool
++mtk_dev_is_wireless(const struct net_device *dev)
++{
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	return dev && dev->ieee80211_ptr;
++#else
++	return false;
++#endif
++}
++
++static inline int
++mtk_ppe_check_pppq_path(struct mtk_mac *mac, struct net_device *idev, int dsa_port)
++{
++	bool wifi_rx = mtk_dev_is_wireless(idev);
++
++	if ((dsa_port >= 0 && dsa_port <= 4) ||
++	    (dsa_port == 5 && wifi_rx))
++		return 1;
++
++	return 0;
++}
++
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -5148,10 +5148,14 @@
+ static u16 mtk_select_queue(struct net_device *dev, struct sk_buff *skb,
+ 			    struct net_device *sb_dev)
+ {
++	u32 mark = skb->mark & MTK_QDMA_QUEUE_MASK;
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	unsigned int dp_idx;
+ 	unsigned int queue = 0;
+ 
++	if (mark > 0 && mark < dev->num_tx_queues)
++		return mark;
++
+ 	if (netdev_uses_dsa(dev)) {
+ 		dp_idx = skb_get_queue_mapping(skb);
+ 		if (dp_idx < MTK_DSA_USER_PORT_MAX)
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -398,6 +398,17 @@
+ 	return 0;
+ }
+ 
++int mtk_foe_entry_set_dscp(struct mtk_eth *eth, struct mtk_foe_entry *entry,
++			   unsigned int dscp)
++{
++	u32 *ib2 = mtk_foe_entry_ib2(eth, entry);
++
++	*ib2 &= ~MTK_FOE_IB2_DSCP;
++	*ib2 |= FIELD_PREP(MTK_FOE_IB2_DSCP, dscp);
++
++	return 0;
++}
++
+ int mtk_foe_entry_set_vlan(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 			   int vid)
+ {
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -394,6 +394,8 @@
+ 				 __be32 *dest_addr, __be16 dest_port);
+ int mtk_foe_entry_set_dsa(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 			  int port);
++int mtk_foe_entry_set_dscp(struct mtk_eth *eth, struct mtk_foe_entry *entry,
++			   unsigned int dscp);
+ int mtk_foe_entry_set_vlan(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 			   int vid);
+ int mtk_foe_entry_set_pppoe(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -175,21 +175,366 @@
+ DEFINE_SHOW_ATTRIBUTE(mtk_ppe_debugfs_foe_all);
+ 
+ static int
++mtk_ppe_internal_debugfs_read_qos(struct seq_file *m, void *private)
++{
++	struct mtk_eth *eth = m->private;
++
++	if (eth->qos_toggle == 0)
++		pr_info("HQoS is disabled now!\n");
++	else if (eth->qos_toggle == 1)
++		pr_info("HQoS is enabled now!\n");
++	else if (eth->qos_toggle == 2)
++		pr_info("Per-port-per-queue mode is enabled!\n");
++
++	return 0;
++}
++
++static int mtk_ppe_internal_debugfs_open_qos(struct inode *inode, struct file *file)
++{
++	return single_open(file, mtk_ppe_internal_debugfs_read_qos,
++			   inode->i_private);
++}
++
++static ssize_t
++mtk_ppe_internal_debugfs_write_qos(struct file *file, const char __user *buffer,
++				   size_t count, loff_t *data)
++{
++	struct seq_file *m = file->private_data;
++	struct mtk_eth *eth = m->private;
++	char buf[8];
++	int len = count;
++
++	if ((len > 8) || copy_from_user(buf, buffer, len))
++		return -EFAULT;
++
++	if (buf[0] == '0') {
++		pr_info("HQoS is going to be disabled !\n");
++		eth->qos_toggle = 0;
++	} else if (buf[0] == '1') {
++		pr_info("HQoS mode is going to be enabled !\n");
++		eth->qos_toggle = 1;
++	} else if (buf[0] == '2') {
++		pr_info("Per-port-per-queue mode is going to be enabled !\n");
++		pr_info("PPPQ use qid 3~8 (scheduler 0).\n");
++		eth->qos_toggle = 2;
++	}
++
++	return len;
++}
++
++static const struct file_operations mtk_ppe_internal_debugfs_qos_fops = {
++	.open = mtk_ppe_internal_debugfs_open_qos,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.write = mtk_ppe_internal_debugfs_write_qos,
++	.release = single_release,
++};
++
++static int
+ mtk_ppe_debugfs_foe_bind_show(struct seq_file *m, void *private)
+ {
+ 	return mtk_ppe_debugfs_foe_show(m, private, true);
+ }
+ DEFINE_SHOW_ATTRIBUTE(mtk_ppe_debugfs_foe_bind);
+ 
++
++/* MediaTek QDMA HQoS control (adapted from mtk-openwrt-feeds for 6.18) */
++struct mtk_qdma_qos_ctx {
++	struct mtk_eth *eth;
++	int id;
++};
++
++static ssize_t mtk_qdma_sched_read(struct file *file, char __user *user_buf,
++				   size_t count, loff_t *ppos)
++{
++	struct mtk_qdma_qos_ctx *ctx = file->private_data;
++	struct mtk_eth *eth = ctx->eth;
++	const struct mtk_soc_data *soc = eth->soc;
++	int id = ctx->id;
++	char buf[256];
++	u32 reg;
++	int len = 0, enable, scheduling, max_rate, exp, i, scheduler;
++
++	if (mtk_is_netsys_v2_or_greater(eth))
++		reg = mtk_r32(eth, soc->reg_map->qdma.tx_sch_rate + (id >> 1) * 4);
++	else
++		reg = mtk_r32(eth, soc->reg_map->qdma.tx_sch_rate);
++	if (id & 1)
++		reg >>= 16;
++	reg &= MTK_QDMA_TX_SCH;
++	enable = FIELD_GET(MTK_QDMA_TX_SCH_RATE_EN, reg);
++	scheduling = FIELD_GET(MTK_QDMA_TX_SCH_MAX_WFQ, reg);
++	max_rate = FIELD_GET(MTK_QDMA_TX_SCH_RATE_MAN, reg);
++	exp = FIELD_GET(MTK_QDMA_TX_SCH_RATE_EXP, reg);
++	while (exp--)
++		max_rate *= 10;
++
++	len += scnprintf(buf + len, sizeof(buf) - len,
++			 "EN\tScheduling\tMAX\tQueue#\n%d\t%s%16d\t",
++			 enable, scheduling ? "WRR" : "SP", max_rate);
++	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
++		mtk_w32(eth, i / MTK_QTX_PER_PAGE, soc->reg_map->qdma.page);
++		reg = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
++			      (i % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++		if (mtk_is_netsys_v2_or_greater(eth))
++			scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, reg);
++		else
++			scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL, reg);
++		if (id == scheduler)
++			len += scnprintf(buf + len, sizeof(buf) - len, "%d ", i);
++	}
++	len += scnprintf(buf + len, sizeof(buf) - len, "\n");
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static ssize_t mtk_qdma_sched_write(struct file *file, const char __user *buf,
++				    size_t length, loff_t *offset)
++{
++	struct mtk_qdma_qos_ctx *ctx = file->private_data;
++	struct mtk_eth *eth = ctx->eth;
++	const struct mtk_soc_data *soc = eth->soc;
++	int id = ctx->id;
++	char line[64] = {0}, scheduling[32];
++	int enable, rate, exp = 0, shift = 0;
++	u32 reg, val = 0;
++
++	if (length >= sizeof(line))
++		return -EINVAL;
++	if (copy_from_user(line, buf, length))
++		return -EFAULT;
++	if (sscanf(line, "%1d %31s %9d", &enable, scheduling, &rate) != 3)
++		return -EFAULT;
++	if (rate < 0 || rate > 1000000)
++		return -EINVAL;
++
++	while (rate > 127) {
++		rate /= 10;
++		exp++;
++	}
++
++	if (enable)
++		val |= MTK_QDMA_TX_SCH_RATE_EN;
++	if (strcmp(scheduling, "sp") != 0)
++		val |= MTK_QDMA_TX_SCH_MAX_WFQ;
++	val |= FIELD_PREP(MTK_QDMA_TX_SCH_RATE_MAN, rate);
++	val |= FIELD_PREP(MTK_QDMA_TX_SCH_RATE_EXP, exp);
++	if (id & 1)
++		shift = 16;
++
++	if (mtk_is_netsys_v2_or_greater(eth))
++		reg = mtk_r32(eth, soc->reg_map->qdma.tx_sch_rate + (id >> 1) * 4);
++	else
++		reg = mtk_r32(eth, soc->reg_map->qdma.tx_sch_rate);
++	reg &= ~(MTK_QDMA_TX_SCH << shift);
++	reg |= val << shift;
++	if (mtk_is_netsys_v2_or_greater(eth))
++		mtk_w32(eth, reg, soc->reg_map->qdma.tx_sch_rate + (id >> 1) * 4);
++	else
++		mtk_w32(eth, reg, soc->reg_map->qdma.tx_sch_rate);
++
++	*offset += length;
++	return length;
++}
++
++static const struct file_operations mtk_qdma_sched_fops = {
++	.open = simple_open,
++	.read = mtk_qdma_sched_read,
++	.write = mtk_qdma_sched_write,
++	.llseek = default_llseek,
++};
++
++static ssize_t mtk_qdma_queue_read(struct file *file, char __user *user_buf,
++				   size_t count, loff_t *ppos)
++{
++	struct mtk_qdma_qos_ctx *ctx = file->private_data;
++	struct mtk_eth *eth = ctx->eth;
++	const struct mtk_soc_data *soc = eth->soc;
++	int id = ctx->id;
++	char buf[256];
++	u32 qtx_sch, qtx_cfg;
++	int len = 0, scheduler;
++	int min_en, min_rate, min_exp;
++	int max_en, max_rate, max_exp, weight;
++
++	mtk_w32(eth, id / MTK_QTX_PER_PAGE, soc->reg_map->qdma.page);
++	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
++			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
++			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++	if (mtk_is_netsys_v2_or_greater(eth))
++		scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, qtx_sch);
++	else
++		scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL, qtx_sch);
++
++	min_en = FIELD_GET(MTK_QTX_SCH_MIN_RATE_EN, qtx_sch);
++	if (mtk_is_netsys_v3_or_greater(eth) && (eth->soc->caps != MT7988_CAPS)) {
++		min_rate = FIELD_GET(MTK_QTX_SCH_MIN_RATE_MAN_V3, qtx_sch);
++		min_exp = FIELD_GET(MTK_QTX_SCH_MIN_RATE_EXP_V3, qtx_sch);
++		max_en = FIELD_GET(MTK_QTX_SCH_MAX_RATE_EN_V3, qtx_sch);
++		weight = FIELD_GET(MTK_QTX_SCH_MAX_RATE_WEIGHT_V3, qtx_sch);
++		max_rate = FIELD_GET(MTK_QTX_SCH_MAX_RATE_MAN_V3, qtx_sch);
++		max_exp = FIELD_GET(MTK_QTX_SCH_MAX_RATE_EXP_V3, qtx_sch);
++	} else {
++		min_rate = FIELD_GET(MTK_QTX_SCH_MIN_RATE_MAN, qtx_sch);
++		min_exp = FIELD_GET(MTK_QTX_SCH_MIN_RATE_EXP, qtx_sch);
++		max_en = FIELD_GET(MTK_QTX_SCH_MAX_RATE_EN, qtx_sch);
++		weight = FIELD_GET(MTK_QTX_SCH_MAX_RATE_WEIGHT, qtx_sch);
++		max_rate = FIELD_GET(MTK_QTX_SCH_MAX_RATE_MAN, qtx_sch);
++		max_exp = FIELD_GET(MTK_QTX_SCH_MAX_RATE_EXP, qtx_sch);
++	}
++	while (min_exp--)
++		min_rate *= 10;
++	while (max_exp--)
++		max_rate *= 10;
++
++	len += scnprintf(buf + len, sizeof(buf) - len,
++			 "scheduler: %d\nhw resv: %d\nsw resv: %d\n",
++			 scheduler, FIELD_GET(MTK_QTX_CFG_HW_RESV, qtx_cfg),
++			 FIELD_GET(MTK_QTX_CFG_SW_RESV, qtx_cfg));
++	len += scnprintf(buf + len, sizeof(buf) - len,
++			 "      EN     RATE     WEIGHT\n");
++	len += scnprintf(buf + len, sizeof(buf) - len,
++			 "max%5d%9d%9d\n", max_en, max_rate, weight);
++	len += scnprintf(buf + len, sizeof(buf) - len,
++			 "min%5d%9d        -\n", min_en, min_rate);
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static ssize_t mtk_qdma_queue_write(struct file *file, const char __user *buf,
++				    size_t length, loff_t *offset)
++{
++	struct mtk_qdma_qos_ctx *ctx = file->private_data;
++	struct mtk_eth *eth = ctx->eth;
++	const struct mtk_soc_data *soc = eth->soc;
++	int id = ctx->id;
++	char line[64] = {0};
++	int scheduler, min_enable, min_rate, min_exp = 0;
++	int max_enable, max_rate, max_exp = 0, weight, resv;
++	u32 qtx_sch = 0, qtx_cfg;
++
++	if (length >= sizeof(line))
++		return -EINVAL;
++	if (copy_from_user(line, buf, length))
++		return -EFAULT;
++	if (sscanf(line, "%d %d %d %d %d %d %d", &scheduler, &min_enable, &min_rate,
++		   &max_enable, &max_rate, &weight, &resv) != 7)
++		return -EFAULT;
++	if (scheduler < 0 || scheduler > 3 || min_rate < 0 || max_rate < 0 ||
++	    min_rate > 1000000 || max_rate > 1000000 || resv < 0 || resv > 255)
++		return -EINVAL;
++
++	while (max_rate > 127) {
++		max_rate /= 10;
++		max_exp++;
++	}
++	while (min_rate > 127) {
++		min_rate /= 10;
++		min_exp++;
++	}
++
++	mtk_w32(eth, id / MTK_QTX_PER_PAGE, soc->reg_map->qdma.page);
++	if (mtk_is_netsys_v2_or_greater(eth))
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_TX_SEL_V2, scheduler);
++	else
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_TX_SEL, scheduler);
++	qtx_sch |= FIELD_PREP(MTK_QTX_SCH_LEAKY_BUCKET_SIZE, 3);
++	if (min_enable)
++		qtx_sch |= MTK_QTX_SCH_MIN_RATE_EN;
++	if (mtk_is_netsys_v3_or_greater(eth) && (eth->soc->caps != MT7988_CAPS)) {
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN_V3, min_rate);
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP_V3, min_exp);
++		if (max_enable)
++			qtx_sch |= MTK_QTX_SCH_MAX_RATE_EN_V3;
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT_V3, weight);
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN_V3, max_rate);
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP_V3, max_exp);
++	} else {
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, min_rate);
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, min_exp);
++		if (max_enable)
++			qtx_sch |= MTK_QTX_SCH_MAX_RATE_EN;
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT, weight);
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, max_rate);
++		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, max_exp);
++	}
++	mtk_w32(eth, qtx_sch, soc->reg_map->qdma.qtx_sch +
++			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++
++	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
++			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++	qtx_cfg &= 0xffff0000;
++	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_HW_RESV, resv);
++	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_SW_RESV, resv);
++	mtk_w32(eth, qtx_cfg, soc->reg_map->qdma.qtx_cfg +
++			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++
++	*offset += length;
++	return length;
++}
++
++static const struct file_operations mtk_qdma_queue_fops = {
++	.open = simple_open,
++	.read = mtk_qdma_queue_read,
++	.write = mtk_qdma_queue_write,
++	.llseek = default_llseek,
++};
++
+ int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index)
+ {
++	struct mtk_eth *eth = ppe->eth;
+ 	struct dentry *root;
++	char name[16];
++	long i;
++	int ret = 0;
+ 
+ 	snprintf(ppe->dirname, sizeof(ppe->dirname), "ppe%d", index);
+ 
+ 	root = debugfs_create_dir(ppe->dirname, NULL);
+ 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_bind_fops);
++	debugfs_create_file("qos_toggle", S_IRUGO, root, eth,
++			    &mtk_ppe_internal_debugfs_qos_fops);
++
++	for (i = 0; i < (mtk_is_netsys_v2_or_greater(eth) ? 4 : 2); i++) {
++		struct mtk_qdma_qos_ctx *ctx;
++
++		ret = snprintf(name, sizeof(name), "qdma_sch%ld", i);
++		if (ret != strlen(name)) {
++			ret = -ENOMEM;
++			goto err;
++		}
++		ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++		if (!ctx) {
++			ret = -ENOMEM;
++			goto err;
++		}
++		ctx->eth = eth;
++		ctx->id = i;
++		debugfs_create_file(name, 0600, root, ctx, &mtk_qdma_sched_fops);
++	}
++
++	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
++		struct mtk_qdma_qos_ctx *ctx;
++
++		ret = snprintf(name, sizeof(name), "qdma_txq%ld", i);
++		if (ret != strlen(name)) {
++			ret = -ENOMEM;
++			goto err;
++		}
++		ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++		if (!ctx) {
++			ret = -ENOMEM;
++			goto err;
++		}
++		ctx->eth = eth;
++		ctx->id = i;
++		debugfs_create_file(name, 0600, root, ctx, &mtk_qdma_queue_fops);
++	}
+ 
+ 	return 0;
++
++err:
++	return ret;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -9,6 +9,8 @@
+ #include <linux/ipv6.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
++#include <net/netfilter/nf_conntrack_acct.h>
++#include <net/netfilter/nf_flow_table.h>
+ #include <net/dsa.h>
+ #include <linux/dsa/8021q.h>
+ #include "mtk_eth_soc.h"
+@@ -217,15 +219,17 @@
+ 
+ static int
+ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+-			   struct net_device *dev, const u8 *dest_mac,
+-			   int *wed_index)
++			   struct net_device *idev, struct net_device *odev,
++			   struct flow_cls_offload *f, const u8 *dest_mac,
++			   int *wed_index, int dscp)
+ {
+ 	struct mtk_wdma_info info = {};
+ 	struct mtk_mac *mac;
+ 	int pse_port, dsa_port, queue;
+ 	u16 push_vid = 0;
++	u32 ct_mark = 0;
+ 
+-	if (mtk_flow_get_wdma_info(dev, dest_mac, &info) == 0) {
++	if (mtk_flow_get_wdma_info(odev, dest_mac, &info) == 0) {
+ 		mtk_foe_entry_set_wdma(eth, foe, info.wdma_idx, info.queue,
+ 				       info.bss, info.wcid, info.amsdu);
+ 		if (mtk_is_netsys_v2_or_greater(eth)) {
+@@ -249,15 +253,18 @@
+ 		goto out;
+ 	}
+ 
+-	dsa_port = mtk_flow_get_dsa_port(&dev, &push_vid);
++	dsa_port = mtk_flow_get_dsa_port(&odev, &push_vid);
+ 
+-	if (dev == eth->netdev[0])
++	if (odev == eth->netdev[0]) {
++		mac = eth->mac[0];
+ 		pse_port = PSE_GDM1_PORT;
+-	else if (dev == eth->netdev[1])
++	} else if (odev == eth->netdev[1]) {
++		mac = eth->mac[1];
+ 		pse_port = PSE_GDM2_PORT;
+-	else if (dev == eth->netdev[2])
++	} else if (odev == eth->netdev[2]) {
++		mac = eth->mac[2];
+ 		pse_port = PSE_GDM3_PORT;
+-	else
++	} else
+ 		return -EOPNOTSUPP;
+ 
+ 	if (dsa_port >= 0) {
+@@ -268,15 +275,42 @@
+ 	}
+ 
+ 	if (dsa_port >= 0 && dsa_port < MTK_DSA_USER_PORT_MAX) {
+-		mac = netdev_priv(dev);
++		mac = netdev_priv(odev);
+ 		queue = mac->dsa_queue_base + mac->dsa_port_rank[dsa_port];
+ 	} else {
+-		queue = pse_port - 1;
++		queue = (pse_port == PSE_GDM3_PORT) ? 2 : pse_port - 1;
++	}
++
++	if (f->flow && f->flow->ct) {
++#if IS_ENABLED(CONFIG_NF_CONNTRACK_MARK)
++		ct_mark = READ_ONCE(f->flow->ct->mark);
++#endif
++	}
++
++	if (eth->qos_toggle == 2 && mtk_ppe_check_pppq_path(mac, idev, dsa_port))
++		mtk_foe_entry_set_queue(eth, foe, queue);
++	else if (eth->qos_toggle == 1 || (ct_mark & MTK_QDMA_QUEUE_MASK) >= 9) {
++		u8 qos_ul_toggle;
++
++		if (eth->qos_toggle == 2)
++			qos_ul_toggle = ((ct_mark >> 16) & MTK_QDMA_QUEUE_MASK) >= 9 ? 1 : 0;
++		else
++			qos_ul_toggle = ((ct_mark >> 16) & MTK_QDMA_QUEUE_MASK) >= 1 ? 1 : 0;
++
++		if (qos_ul_toggle == 1) {
++			if (odev == eth->netdev[1])
++				mtk_foe_entry_set_queue(eth, foe,
++							(ct_mark >> 16) & MTK_QDMA_QUEUE_MASK);
++			else
++				mtk_foe_entry_set_queue(eth, foe,
++							ct_mark & MTK_QDMA_QUEUE_MASK);
++		} else
++			mtk_foe_entry_set_queue(eth, foe, ct_mark & MTK_QDMA_QUEUE_MASK);
+ 	}
+-	mtk_foe_entry_set_queue(eth, foe, queue);
+ 
+ out:
+ 	mtk_foe_entry_set_pse_port(eth, foe, pse_port);
++	mtk_foe_entry_set_dscp(eth, foe, dscp);
+ 
+ 	return 0;
+ }
+@@ -314,6 +348,7 @@
+ 	int wed_index = -1;
+ 	u16 addr_type = 0;
+ 	u8 l4proto = 0;
++	u8 dscp = 0;
+ 	int err = 0;
+ 	int i;
+ 
+@@ -373,6 +408,13 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IP)) {
++		struct flow_match_ip match;
++
++		flow_rule_match_ip(rule, &match);
++		dscp = match.key->tos;
++	}
++
+ 	switch (addr_type) {
+ 	case 0:
+ 		offload_type = MTK_PPE_PKT_TYPE_BRIDGE;
+@@ -520,8 +562,8 @@
+ 			return err;
+ 	}
+ 
+-	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
+-					 &wed_index);
++	err = mtk_flow_set_output_device(eth, &foe, idev, odev, f,
++					 data.eth.h_dest, &wed_index, dscp);
+ 	if (err)
+ 		return err;
+ 
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -694,6 +694,7 @@
+ 	enum flow_cls_command command;
+ 	bool use_act_stats;
+ 	unsigned long cookie;
++	struct flow_offload *flow;
+ 	struct flow_rule *rule;
+ 	struct flow_stats stats;
+ 	u32 classid;
+--- a/include/net/netfilter/nf_conntrack_extend.h
++++ b/include/net/netfilter/nf_conntrack_extend.h
+@@ -13,6 +13,7 @@
+ #endif
+ 	NF_CT_EXT_SEQADJ,
+ 	NF_CT_EXT_ACCT,
++	NF_CT_EXT_QOS,
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	NF_CT_EXT_ECACHE,
+ #endif
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -36,6 +36,7 @@
+ 	};
+ 	struct flow_dissector_key_tcp			tcp;
+ 	struct flow_dissector_key_ports			tp;
++	struct flow_dissector_key_ip			ip;
+ } __aligned(BITS_PER_LONG / 8); /* Ensure that we can do comparisons as longs. */
+ 
+ struct nf_flow_match {
+@@ -137,6 +138,7 @@
+ 					xmit_type:3,
+ 					encap_num:2,
+ 					in_vlan_ingress:2;
++	u8				tos;
+ 	u16				mtu;
+ 	union {
+ 		struct {
+--- a/include/net/netns/conntrack.h
++++ b/include/net/netns/conntrack.h
+@@ -88,6 +88,7 @@
+ 	u8			sysctl_log_invalid; /* Log invalid packets */
+ 	u8			sysctl_events;
+ 	u8			sysctl_acct;
++	u8			sysctl_qos;
+ 	u8			sysctl_tstamp;
+ 	u8			sysctl_checksum;
+ 
+--- a/net/netfilter/Makefile
++++ b/net/netfilter/Makefile
+@@ -4,7 +4,7 @@
+ nf_conntrack-y	:= nf_conntrack_core.o nf_conntrack_standalone.o nf_conntrack_expect.o nf_conntrack_helper.o \
+ 		   nf_conntrack_proto.o nf_conntrack_proto_generic.o nf_conntrack_proto_tcp.o nf_conntrack_proto_udp.o \
+ 		   nf_conntrack_proto_icmp.o \
+-		   nf_conntrack_extend.o nf_conntrack_acct.o nf_conntrack_seqadj.o
++		   nf_conntrack_extend.o nf_conntrack_acct.o nf_conntrack_qos.o nf_conntrack_seqadj.o
+ 
+ nf_conntrack-$(subst m,y,$(CONFIG_IPV6)) += nf_conntrack_proto_icmpv6.o
+ nf_conntrack-$(CONFIG_NF_CONNTRACK_TIMEOUT) += nf_conntrack_timeout.o
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -41,6 +41,7 @@
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
++#include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_ecache.h>
+ #include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/netfilter/nf_conntrack_timestamp.h>
+@@ -1784,6 +1785,7 @@
+ 				      GFP_ATOMIC);
+ 
+ 	nf_ct_acct_ext_add(ct, GFP_ATOMIC);
++	nf_ct_qos_ext_add(ct, GFP_ATOMIC);
+ 	nf_ct_tstamp_ext_add(ct, GFP_ATOMIC);
+ 	nf_ct_labels_ext_add(ct);
+ 
+@@ -2754,6 +2756,7 @@
+ 		goto err_expect;
+ 
+ 	nf_conntrack_acct_pernet_init(net);
++	nf_conntrack_qos_pernet_init(net);
+ 	nf_conntrack_tstamp_pernet_init(net);
+ 	nf_conntrack_ecache_pernet_init(net);
+ 	nf_conntrack_proto_pernet_init(net);
+--- a/net/netfilter/nf_conntrack_extend.c
++++ b/net/netfilter/nf_conntrack_extend.c
+@@ -23,6 +23,7 @@
+ #include <net/netfilter/nf_conntrack_labels.h>
+ #include <net/netfilter/nf_conntrack_synproxy.h>
+ #include <net/netfilter/nf_conntrack_act_ct.h>
++#include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_nat.h>
+ 
+ #define NF_CT_EXT_PREALLOC	128u /* conntrack events are on by default */
+@@ -34,6 +35,7 @@
+ #endif
+ 	[NF_CT_EXT_SEQADJ] = sizeof(struct nf_conn_seqadj),
+ 	[NF_CT_EXT_ACCT] = sizeof(struct nf_conn_acct),
++	[NF_CT_EXT_QOS] = sizeof(struct nf_conn_qos),
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	[NF_CT_EXT_ECACHE] = sizeof(struct nf_conntrack_ecache),
+ #endif
+--- a/net/netfilter/nf_conntrack_netlink.c
++++ b/net/netfilter/nf_conntrack_netlink.c
+@@ -43,6 +43,7 @@
+ #include <net/netfilter/nf_conntrack_l4proto.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
++#include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/netfilter/nf_conntrack_timestamp.h>
+ #include <net/netfilter/nf_conntrack_labels.h>
+@@ -2314,6 +2315,7 @@
+ 		goto err2;
+ 
+ 	nf_ct_acct_ext_add(ct, GFP_ATOMIC);
++	nf_ct_qos_ext_add(ct, GFP_ATOMIC);
+ 	nf_ct_tstamp_ext_add(ct, GFP_ATOMIC);
+ 	nf_ct_ecache_ext_add(ct, 0, 0, GFP_ATOMIC);
+ 	nf_ct_labels_ext_add(ct);
+--- a/net/netfilter/nf_conntrack_standalone.c
++++ b/net/netfilter/nf_conntrack_standalone.c
+@@ -22,6 +22,7 @@
+ #include <net/netfilter/nf_conntrack_expect.h>
+ #include <net/netfilter/nf_conntrack_helper.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
++#include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/netfilter/nf_conntrack_timestamp.h>
+ #include <linux/rculist_nulls.h>
+@@ -301,6 +302,18 @@
+ 		   (unsigned long long)atomic64_read(&counter[dir].bytes));
+ }
+ 
++static void
++seq_print_qos(struct seq_file *s, const struct nf_conn *ct, int dir)
++{
++	struct nf_conn_qos *qos;
++
++	qos = nf_conn_qos_find(ct);
++	if (!qos)
++		return;
++
++	seq_printf(s, "tos=%u ", qos->tos[dir].value);
++}
++
+ /* return 0 on success, 1 in case of error */
+ static int ct_seq_show(struct seq_file *s, void *v)
+ {
+@@ -355,6 +368,8 @@
+ 
+ 	seq_print_acct(s, ct, IP_CT_DIR_ORIGINAL);
+ 
++	seq_print_qos(s, ct, IP_CT_DIR_ORIGINAL);
++
+ 	if (!(test_bit(IPS_SEEN_REPLY_BIT, &ct->status)))
+ 		seq_puts(s, "[UNREPLIED] ");
+ 
+@@ -364,6 +379,8 @@
+ 
+ 	seq_print_acct(s, ct, IP_CT_DIR_REPLY);
+ 
++	seq_print_qos(s, ct, IP_CT_DIR_REPLY);
++
+ 	if (test_bit(IPS_HW_OFFLOAD_BIT, &ct->status))
+ 		seq_puts(s, "[HW_OFFLOAD] ");
+ 	else if (test_bit(IPS_OFFLOAD_BIT, &ct->status))
+@@ -646,6 +663,7 @@
+ 	NF_SYSCTL_CT_LOG_INVALID,
+ 	NF_SYSCTL_CT_EXPECT_MAX,
+ 	NF_SYSCTL_CT_ACCT,
++	NF_SYSCTL_CT_QOS,
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	NF_SYSCTL_CT_EVENTS,
+ #endif
+@@ -753,6 +771,15 @@
+ 		.extra1 	= SYSCTL_ZERO,
+ 		.extra2 	= SYSCTL_ONE,
+ 	},
++	[NF_SYSCTL_CT_QOS] = {
++		.procname	= "nf_conntrack_qos",
++		.data		= &init_net.ct.sysctl_qos,
++		.maxlen		= sizeof(u8),
++		.mode		= 0644,
++		.proc_handler	= proc_dou8vec_minmax,
++		.extra1 	= SYSCTL_ZERO,
++		.extra2 	= SYSCTL_TWO_HUNDRED,
++	},
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 	[NF_SYSCTL_CT_EVENTS] = {
+ 		.procname	= "nf_conntrack_events",
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -9,6 +9,7 @@
+ #include <net/ip6_route.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_l4proto.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
+@@ -390,6 +391,7 @@
+ 
+ void flow_offload_teardown(struct flow_offload *flow)
+ {
++	nf_ct_qos_clear(flow->ct);
+ 	clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
+ 	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
+ 		flow_offload_fixup_ct(flow);
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -385,6 +385,7 @@
+ 	struct flow_offload *flow;
+ 	unsigned int thoff, mtu;
+ 	struct iphdr *iph;
++	struct net *net;
+ 
+ 	dir = tuplehash->tuple.dir;
+ 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+@@ -406,6 +407,10 @@
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
+ 
++	net = nf_ct_net(flow->ct);
++	if (net->ct.sysctl_qos)
++		ipv4_change_dsfield(iph, 0u, flow->tuplehash[dir].tuple.tos);
++
+ 	flow_offload_refresh(flow_table, flow, false);
+ 
+ 	nf_flow_encap_pop(skb, tuplehash);
+@@ -675,6 +680,7 @@
+ 	struct flow_offload *flow;
+ 	unsigned int thoff, mtu;
+ 	struct ipv6hdr *ip6h;
++	struct net *net;
+ 
+ 	dir = tuplehash->tuple.dir;
+ 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+@@ -696,6 +702,10 @@
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
+ 
++	net = nf_ct_net(flow->ct);
++	if (net->ct.sysctl_qos)
++		ipv6_change_dsfield(ip6h, 0u, flow->tuplehash[dir].tuple.tos);
++
+ 	flow_offload_refresh(flow_table, flow, false);
+ 
+ 	nf_flow_encap_pop(skb, tuplehash);
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -105,6 +105,7 @@
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_IPV6_ADDRS, ipv6);
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_TCP, tcp);
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_PORTS, tp);
++	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_IP, ip);
+ 
+ 	if (other_dst && other_dst->lwtstate) {
+ 		tun_info = lwt_tun_info(other_dst->lwtstate);
+@@ -184,9 +185,13 @@
+ 	key->basic.ip_proto = tuple->l4proto;
+ 	mask->basic.ip_proto = 0xff;
+ 
++	key->ip.tos = tuple->tos;
++	mask->ip.tos = 0xff;
++
+ 	match->dissector.used_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+ 				      BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+-				      BIT_ULL(FLOW_DISSECTOR_KEY_BASIC);
++				      BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
++				      BIT_ULL(FLOW_DISSECTOR_KEY_IP);
+ 
+ 	switch (tuple->l4proto) {
+ 	case IPPROTO_TCP:
+@@ -884,11 +889,13 @@
+ }
+ 
+ static void nf_flow_offload_init(struct flow_cls_offload *cls_flow,
++				 struct flow_offload *flow,
+ 				 __be16 proto, int priority,
+ 				 enum flow_cls_command cmd,
+ 				 const struct flow_offload_tuple *tuple,
+ 				 struct netlink_ext_ack *extack)
+ {
++	cls_flow->flow = flow;
+ 	cls_flow->common.protocol = proto;
+ 	cls_flow->common.prio = priority;
+ 	cls_flow->common.extack = extack;
+@@ -910,7 +917,7 @@
+ 	__be16 proto = ETH_P_ALL;
+ 	int err, i = 0;
+ 
+-	nf_flow_offload_init(&cls_flow, proto, priority, cmd,
++	nf_flow_offload_init(&cls_flow, flow, proto, priority, cmd,
+ 			     &flow->tuplehash[dir].tuple, &extack);
+ 	if (cmd == FLOW_CLS_REPLACE)
+ 		cls_flow.rule = flow_rule->rule;
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -12,6 +12,7 @@
+ #include <net/flow.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_tables_core.h>
++#include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_flow_table.h>
+@@ -20,6 +21,19 @@
+ 	struct nft_flowtable	*flowtable;
+ };
+ 
++static void
++nft_flow_offload_dscp_init(struct flow_offload *flow, const struct nf_conn *ct,
++			   enum ip_conntrack_dir dir)
++{
++	struct nf_conn_qos *qos;
++
++	qos = nf_conn_qos_find(ct);
++	if (qos) {
++		flow->tuplehash[dir].tuple.tos = qos->tos[dir].value;
++		flow->tuplehash[!dir].tuple.tos = qos->tos[!dir].value;
++	}
++}
++
+ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+ {
+ 	if (skb_sec_path(skb))
+@@ -58,6 +72,11 @@
+ 	struct flow_offload *flow;
+ 	enum ip_conntrack_dir dir;
+ 	struct nf_conn *ct;
++	struct nf_conn_qos *qos;
++	struct ipv6hdr *ip6h;
++	struct iphdr *iph;
++	u32 offset = 0;
++	u8 tos = 0;
+ 	int ret;
+ 
+ 	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
+@@ -101,10 +120,33 @@
+ 	if (!nf_ct_is_confirmed(ct))
+ 		goto out;
+ 
++	dir = CTINFO2DIR(ctinfo);
++
++	qos = nf_conn_qos_find(ct);
++	if (qos) {
++		struct net *net = nf_ct_net(ct);
++
++		switch (nft_pf(pkt)) {
++		case NFPROTO_IPV4:
++			iph = (struct iphdr *)(skb_network_header(pkt->skb) + offset);
++			tos = iph->tos;
++			break;
++		case NFPROTO_IPV6:
++			ip6h = (struct ipv6hdr *)(skb_network_header(pkt->skb) + offset);
++			tos = ipv6_get_dsfield(ip6h);
++			break;
++		}
++
++		qos->tos[dir].value = tos;
++		atomic64_add(1, &qos->tos[dir].counter);
++
++		if (atomic64_read(&qos->tos[dir].counter) < net->ct.sysctl_qos)
++			goto out;
++	}
++
+ 	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
+ 		goto out;
+ 
+-	dir = CTINFO2DIR(ctinfo);
+ 	if (nft_flow_route(pkt, ct, &route, dir, priv->flowtable) < 0)
+ 		goto err_flow_route;
+ 
+@@ -116,6 +158,8 @@
+ 	if (tcph)
+ 		flow_offload_ct_tcp(ct);
+ 
++	nft_flow_offload_dscp_init(flow, ct, dir);
++
+ 	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+ 	ret = flow_offload_add(flowtable, flow);
+ 	if (ret < 0)
+--- a/net/netfilter/xt_FLOWOFFLOAD.c
++++ b/net/netfilter/xt_FLOWOFFLOAD.c
+@@ -12,6 +12,7 @@
+ #include <linux/if_vlan.h>
+ #include <net/ip.h>
+ #include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_conntrack_helper.h>
+ #include <net/netfilter/nf_flow_table.h>
+@@ -49,6 +50,19 @@
+ 
+ struct xt_flowoffload_table flowtable[2];
+ 
++static void
++xt_flowoffload_dscp_init(struct flow_offload *flow, const struct nf_conn *ct,
++			 enum ip_conntrack_dir dir)
++{
++	struct nf_conn_qos *qos;
++
++	qos = nf_conn_qos_find(ct);
++	if (qos) {
++		flow->tuplehash[dir].tuple.tos = qos->tos[dir].value;
++		flow->tuplehash[!dir].tuple.tos = qos->tos[!dir].value;
++	}
++}
++
+ static unsigned int
+ xt_flowoffload_net_hook(void *priv, struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+@@ -484,6 +498,11 @@
+ 	struct net_device *devs[2] = {};
+ 	struct nf_conn *ct;
+ 	struct net *net;
++	struct nf_conn_qos *qos;
++	struct ipv6hdr *ip6h;
++	struct iphdr *iph;
++	u32 offset = 0;
++	u8 tos = 0;
+ 
+ 	if (xt_flowoffload_skip(skb, xt_family(par)))
+ 		return XT_CONTINUE;
+@@ -517,6 +536,28 @@
+ 
+ 	dir = CTINFO2DIR(ctinfo);
+ 
++	qos = nf_conn_qos_find(ct);
++	if (qos) {
++		struct net *net = nf_ct_net(ct);
++
++		switch (xt_family(par)) {
++		case NFPROTO_IPV4:
++			iph = (struct iphdr *)(skb_network_header(skb) + offset);
++			tos = iph->tos;
++			break;
++		case NFPROTO_IPV6:
++			ip6h = (struct ipv6hdr *)(skb_network_header(skb) + offset);
++			tos = ipv6_get_dsfield(ip6h);
++			break;
++		}
++
++		qos->tos[dir].value = tos;
++		atomic64_add(1, &qos->tos[dir].counter);
++
++		if (atomic64_read(&qos->tos[dir].counter) < net->ct.sysctl_qos)
++			return XT_CONTINUE;
++	}
++
+ 	devs[dir] = xt_out(par);
+ 	devs[!dir] = xt_in(par);
+ 
+@@ -535,6 +576,8 @@
+ 
+ 	flow_offload_route_init(flow, &route);
+ 
++	xt_flowoffload_dscp_init(flow, ct, dir);
++
+ 	if (tcph) {
+ 		ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
+ 		ct->proto.tcp.seen[1].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
+diff --git a/include/net/netfilter/nf_conntrack_qos.h b/include/net/netfilter/nf_conntrack_qos.h
+new file mode 100644
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2025 MediaTek Inc.
++ */
++
++#ifndef _NF_CONNTRACK_QOS_H
++#define _NF_CONNTRACK_QOS_H
++#include <net/net_namespace.h>
++#include <linux/netfilter/nf_conntrack_common.h>
++#include <linux/netfilter/nf_conntrack_tuple_common.h>
++#include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_conntrack_extend.h>
++
++struct nf_conn_tos {
++	u8		value;
++	atomic64_t	counter;
++};
++
++struct nf_conn_qos {
++	struct nf_conn_tos	tos[IP_CT_DIR_MAX];
++};
++
++static inline
++struct nf_conn_qos *nf_conn_qos_find(const struct nf_conn *ct)
++{
++	return nf_ct_ext_find(ct, NF_CT_EXT_QOS);
++}
++
++static inline
++struct nf_conn_qos *nf_ct_qos_ext_add(struct nf_conn *ct, gfp_t gfp)
++{
++#if IS_ENABLED(CONFIG_NF_CONNTRACK)
++	struct net *net = nf_ct_net(ct);
++	struct nf_conn_qos *qos;
++
++	if (!net->ct.sysctl_qos)
++		return NULL;
++
++	qos = nf_ct_ext_add(ct, NF_CT_EXT_QOS, gfp);
++	if (!qos)
++		pr_debug("failed to add qos extension area");
++
++	memset(qos, 0, sizeof(struct nf_conn_qos));
++
++	return qos;
++#else
++	return NULL;
++#endif
++}
++
++static inline void nf_ct_qos_clear(struct nf_conn *ct)
++{
++#if IS_ENABLED(CONFIG_NF_CONNTRACK)
++	struct nf_conn_qos *qos;
++
++	qos = nf_ct_ext_find(ct, NF_CT_EXT_QOS);
++	if (qos)
++		memset(qos, 0, sizeof(struct nf_conn_qos));
++#endif
++}
++
++void nf_conntrack_qos_pernet_init(struct net *net);
++
++#endif /* _NF_CONNTRACK_QOS_H */
+diff --git a/net/netfilter/nf_conntrack_qos.c b/net/netfilter/nf_conntrack_qos.c
+new file mode 100644
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2025 MediaTek Inc.
++ */
++
++/* QoS handling for netfilter. */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/netfilter.h>
++#include <linux/slab.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/export.h>
++
++#include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_conntrack_extend.h>
++#include <net/netfilter/nf_conntrack_qos.h>
++
++static unsigned short nf_ct_qos __read_mostly = 3;
++
++module_param_named(qos, nf_ct_qos, ushort, 0644);
++MODULE_PARM_DESC(qos, "Enable connection tracking qos.");
++
++void nf_conntrack_qos_pernet_init(struct net *net)
++{
++	net->ct.sysctl_qos = nf_ct_qos;
++}
++

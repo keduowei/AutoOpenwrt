@@ -1,0 +1,25 @@
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -179,12 +179,7 @@
+ {
+ 	struct mtk_eth *eth = m->private;
+ 
+-	if (eth->qos_toggle == 0)
+-		pr_info("HQoS is disabled now!\n");
+-	else if (eth->qos_toggle == 1)
+-		pr_info("HQoS is enabled now!\n");
+-	else if (eth->qos_toggle == 2)
+-		pr_info("Per-port-per-queue mode is enabled!\n");
++	seq_printf(m, "%d\n", eth->qos_toggle);
+ 
+ 	return 0;
+ }
+@@ -494,7 +489,7 @@
+ 	root = debugfs_create_dir(ppe->dirname, NULL);
+ 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_bind_fops);
+-	debugfs_create_file("qos_toggle", S_IRUGO, root, eth,
++	debugfs_create_file("qos_toggle", 0644, root, eth,
+ 			    &mtk_ppe_internal_debugfs_qos_fops);
+ 
+ 	for (i = 0; i < (mtk_is_netsys_v2_or_greater(eth) ? 4 : 2); i++) {

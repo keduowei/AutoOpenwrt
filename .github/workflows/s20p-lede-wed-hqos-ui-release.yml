@@ -1,0 +1,28 @@
+name: Release S20P LEDE WED HQoS UI
+
+on:
+  push:
+    branches:
+      - s20p-lede-wed-hqos-ui
+    paths:
+      - 's20p-lede-wed-hqos-ui/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2.1.0
+        with:
+          tag_name: s20p-lede-wed-hqos-ui-20270102
+          name: CLX S20P LEDE 6.18.67 + WED + PPE/HWNAT + HQoS 硬件加速面板
+          body_path: s20p-lede-wed-hqos-ui/RELEASE.md
+          files: s20p-lede-wed-hqos-ui/*
+          fail_on_unmatched_files: true
