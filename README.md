@@ -4,6 +4,8 @@
 恩山https://www.right.com.cn/forum/?607080
 
 https://github.com/pbs05/ponwrt/
+https://github.com/coolsnowwolf/lede
+https://github.com/lyq1996/rtl9617c-openwrt
 
 tg群聊：https://t.me/+BeBGWppfc8A2Yjg1
 <img width="1808" height="1127" alt="UMIG3QR2OF3@@QE%8ULC%@B" src="https://github.com/user-attachments/assets/ab6971ce-9a42-40c4-9618-b1cde20bbacd" />
